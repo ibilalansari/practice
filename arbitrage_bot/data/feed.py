@@ -286,8 +286,11 @@ class LiveFeed:
 
     def __init__(self, config: DataConfig, market_ids: list[str]):
         self._config = config
-        self._market_ids = market_ids
+        self._market_ids = market_ids          # token IDs from markets.py (ALL_TOKEN_IDS)
         self._subscribers: list[Callable[[MarketSnapshot], None]] = []
+        # Accumulates partial book state (YES or NO) until both sides arrive
+        # Structure: { condition_id: {"yes_book": OrderBook, "no_book": OrderBook} }
+        self._book_state: dict[str, dict] = {}
 
     def subscribe(self, handler: Callable[[MarketSnapshot], None]) -> None:
         self._subscribers.append(handler)
@@ -301,31 +304,182 @@ class LiveFeed:
         url = self._config.polymarket_ws_url
         logger.info("Connecting to live feed: %s", url)
 
-        async with websockets.connect(url) as ws:
-            # Subscribe to price updates for all markets
-            subscribe_msg = {
-                "type": "subscribe",
-                "channel": "price_change",
-                "market_slugs": self._market_ids,
-            }
-            await ws.send(str(subscribe_msg))
+        # Reconnect loop — WebSocket connections drop periodically
+        while True:
+            try:
+                async with websockets.connect(
+                    url,
+                    ping_interval=20,   # keep-alive ping every 20s
+                    ping_timeout=10,
+                ) as ws:
+                    logger.info("WebSocket connected")
+                    await self._subscribe(ws)
+                    async for raw_msg in ws:
+                        try:
+                            snapshot = self._parse_message(raw_msg)
+                            if snapshot:
+                                for handler in self._subscribers:
+                                    try:
+                                        handler(snapshot)
+                                    except Exception as exc:
+                                        logger.error("Handler error: %s", exc)
+                        except Exception as exc:
+                            logger.error("Parse error: %s | msg: %s", exc, raw_msg[:200])
+            except Exception as exc:
+                logger.warning("WebSocket disconnected: %s — reconnecting in 5s", exc)
+                await asyncio.sleep(5)
 
-            async for raw_msg in ws:
-                try:
-                    snapshot = self._parse_message(raw_msg)
-                    if snapshot:
-                        for handler in self._subscribers:
-                            handler(snapshot)
-                except Exception as exc:
-                    logger.error("Parse error: %s | msg: %s", exc, raw_msg[:200])
+    async def _subscribe(self, ws) -> None:
+        """Send subscription message for all tracked token IDs."""
+        import json
+        subscribe_msg = {
+            "auth": {},   # no auth needed for public market data
+            "type": "subscribe",
+            "channel": "price_change",
+            # TODO: market_ids here must be the TOKEN IDs from markets.py (ALL_TOKEN_IDS),
+            # NOT condition IDs. The WS API filters by token ID.
+            "market_slugs": self._market_ids,
+        }
+        await ws.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to %d token IDs", len(self._market_ids))
 
     def _parse_message(self, raw: str) -> Optional[MarketSnapshot]:
         """
-        Parse Polymarket WebSocket message into MarketSnapshot.
-        Real implementation would deserialize the CLOB message format.
+        Parse a Polymarket CLOB WebSocket message into a MarketSnapshot.
+
+        Polymarket sends two relevant event types:
+        ─────────────────────────────────────────────────────────────
+        1. "book" — full order book snapshot for one token (asset_id)
+           {
+             "event_type": "book",
+             "asset_id":   "1234...5678",   ← YES or NO token ID
+             "market":     "0xConditionId",
+             "buys":  [{"price": "0.50", "size": "200"}, ...],  ← bids
+             "sells": [{"price": "0.52", "size": "150"}, ...],  ← asks
+             "timestamp": "2024-01-01T00:00:00Z"
+           }
+
+        2. "price_change" — incremental update for one or more tokens
+           {
+             "event_type": "price_change",
+             "changes": [
+               {"asset_id": "...", "price": "0.52", "side": "SELL", "size": "100"},
+               ...
+             ]
+           }
+
+        We accumulate YES and NO books per market_id, then emit a
+        MarketSnapshot once BOTH sides are populated.
+
+        NOTE: Polymarket "buys" = bids (someone willing to buy), "sells" = asks.
         """
-        # TODO: implement Polymarket message deserialization
-        # Message format reference: https://docs.polymarket.com/#websocket-api
-        raise NotImplementedError(
-            "LiveFeed._parse_message: implement Polymarket message parsing"
+        import json
+        from .markets import TOKEN_TO_MARKET, CONDITION_TO_MARKET
+
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("JSON decode error: %s | raw=%s", exc, raw[:200])
+            return None
+
+        event_type = msg.get("event_type") or msg.get("type")
+
+        # ── Full book snapshot ────────────────────────────────────────────────
+        if event_type == "book":
+            asset_id = msg.get("asset_id", "")
+            market_info = TOKEN_TO_MARKET.get(asset_id)
+            if market_info is None:
+                return None  # token not in our watch list
+
+            bids = [
+                PriceLevel(price=float(lvl["price"]), size=float(lvl["size"]))
+                for lvl in msg.get("buys", [])
+            ]
+            asks = [
+                PriceLevel(price=float(lvl["price"]), size=float(lvl["size"]))
+                for lvl in msg.get("sells", [])
+            ]
+            bids.sort(key=lambda x: x.price, reverse=True)
+            asks.sort(key=lambda x: x.price)
+
+            book = OrderBook(bids=bids, asks=asks, last_updated=time.time())
+
+            # Store partial book state until the other side arrives
+            condition_id = market_info["condition_id"]
+            is_yes = (asset_id == market_info["yes_token_id"])
+            self._book_state.setdefault(condition_id, {})[
+                "yes_book" if is_yes else "no_book"
+            ] = book
+
+            return self._try_build_snapshot(condition_id, market_info)
+
+        # ── Incremental price change ──────────────────────────────────────────
+        if event_type == "price_change":
+            # Apply each change to the stored book, then rebuild snapshot
+            last_snapshot = None
+            for change in msg.get("changes", []):
+                asset_id = change.get("asset_id", "")
+                market_info = TOKEN_TO_MARKET.get(asset_id)
+                if market_info is None:
+                    continue
+
+                condition_id = market_info["condition_id"]
+                is_yes = (asset_id == market_info["yes_token_id"])
+                side_key = "yes_book" if is_yes else "no_book"
+
+                existing_book: Optional[OrderBook] = (
+                    self._book_state.get(condition_id, {}).get(side_key)
+                )
+                if existing_book is None:
+                    continue  # haven't received full book yet — skip delta
+
+                price = float(change["price"])
+                size = float(change["size"])
+                side = change.get("side", "")  # "BUY" = bid, "SELL" = ask
+
+                # Update the relevant level in the book
+                if side == "SELL":   # ask level
+                    existing_book.asks = [
+                        lvl for lvl in existing_book.asks if lvl.price != price
+                    ]
+                    if size > 0:
+                        existing_book.asks.append(PriceLevel(price=price, size=size))
+                    existing_book.asks.sort(key=lambda x: x.price)
+                else:                # bid level
+                    existing_book.bids = [
+                        lvl for lvl in existing_book.bids if lvl.price != price
+                    ]
+                    if size > 0:
+                        existing_book.bids.append(PriceLevel(price=price, size=size))
+                    existing_book.bids.sort(key=lambda x: x.price, reverse=True)
+
+                existing_book.last_updated = time.time()
+                last_snapshot = self._try_build_snapshot(condition_id, market_info)
+
+            return last_snapshot
+
+        return None
+
+    def _try_build_snapshot(
+        self, condition_id: str, market_info: dict
+    ) -> Optional["MarketSnapshot"]:
+        """
+        Build a MarketSnapshot if both YES and NO books are available.
+        Returns None if we're still waiting for one side.
+        """
+        state = self._book_state.get(condition_id, {})
+        yes_book = state.get("yes_book")
+        no_book = state.get("no_book")
+
+        if yes_book is None or no_book is None:
+            return None  # still waiting for the other side
+
+        return MarketSnapshot(
+            market_id=condition_id,
+            name=market_info["name"],
+            yes_book=yes_book,
+            no_book=no_book,
+            category=market_info.get("category", "general"),
+            tags=[market_info.get("category", "")],
+            timestamp=time.time(),
         )

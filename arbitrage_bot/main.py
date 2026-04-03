@@ -40,12 +40,13 @@ from typing import Optional
 
 from .core.config import load_config
 from .core.models import ArbOpportunity, PortfolioState
-from .data.feed import MockFeed
+from .data.feed import MockFeed, LiveFeed
 from .data.cache import MarketCache
 from .strategies.yes_no_arb import YesNoArbStrategy
 from .strategies.overpriced import OverpricedStrategy
 from .strategies.cross_market import CrossMarketStrategy
 from .execution.engine import ExecutionEngine
+from .execution.live_trader import LiveTrader
 from .risk.manager import RiskManager
 from .analytics.logger import TradeLogger
 from .analytics.dashboard import Dashboard
@@ -65,10 +66,12 @@ class ArbBot:
     Wires together all modules and runs the main event loop.
     """
 
-    def __init__(self, config=None, duration: Optional[float] = None):
+    def __init__(self, config=None, duration: Optional[float] = None, live: bool = False):
         self._config = config or load_config()
         self._duration = duration
         self._running = False
+        self._live = live
+        self._live_trader: Optional[LiveTrader] = None
 
         # Core components
         self._portfolio = PortfolioState(cash=self._config.starting_capital)
@@ -76,9 +79,27 @@ class ArbBot:
             stale_threshold_ms=self._config.data.stale_data_threshold_ms
         )
         self._risk = RiskManager(self._config)
-        self._feed = MockFeed(self._config.data, seed=42)
+
+        if live:
+            # ── Live mode: real Polymarket data + real order execution ────────
+            # TODO: Ensure markets.py is populated with real market IDs before
+            # running in live mode (see arbitrage_bot/data/markets.py).
+            from .data.markets import ALL_TOKEN_IDS
+            if not ALL_TOKEN_IDS or "TODO" in ALL_TOKEN_IDS[0]:
+                raise RuntimeError(
+                    "Live mode requires real market IDs.\n"
+                    "Edit arbitrage_bot/data/markets.py and replace the TODO placeholders."
+                )
+            self._feed = LiveFeed(self._config.data, market_ids=ALL_TOKEN_IDS)
+            self._live_trader = LiveTrader(self._config)
+        else:
+            # ── Paper mode: mock data feed ─────────────────────────────────
+            self._feed = MockFeed(self._config.data, seed=42)
+            self._live_trader = None
+
         self._execution = ExecutionEngine(
-            self._config, self._cache, self._portfolio, self._risk
+            self._config, self._cache, self._portfolio, self._risk,
+            live_trader=self._live_trader,
         )
 
         # Strategies
@@ -107,12 +128,21 @@ class ArbBot:
         self._running = True
         self._start_time = time.time()
 
+        mode = "LIVE" if self._live else f"paper ({self._config.execution.mode})"
+        market_count = (
+            len(self._feed._prices)
+            if not self._live
+            else len(getattr(self._feed, "_market_ids", []))
+        )
         logger.info(
             "ArbBot starting | mode=%s | capital=$%.2f | markets=%d",
-            self._config.execution.mode,
+            mode,
             self._config.starting_capital,
-            len(self._feed._prices),
+            market_count,
         )
+
+        if self._live and self._live_trader:
+            await self._live_trader.start()
 
         # Register feed handler
         self._feed.subscribe(self._on_market_update)
@@ -134,6 +164,8 @@ class ArbBot:
             pass
         finally:
             self._running = False
+            if self._live_trader:
+                await self._live_trader.stop()
             self._print_final_report()
 
     def _on_market_update(self, snapshot) -> None:
@@ -289,6 +321,19 @@ def main():
     parser.add_argument("--order-size", type=float, default=100.0, help="Order size per trade in USDC")
     parser.add_argument("--min-roi", type=float, default=0.005, help="Minimum ROI threshold (e.g. 0.005 = 0.5%)")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
+    parser.add_argument(
+        "--live", action="store_true",
+        help=(
+            "Connect to live Polymarket feed and submit real orders. "
+            "Requires POLYMARKET_* env vars and populated markets.py. "
+            "Use --execution-mode=paper with --live to test the feed without placing orders."
+        ),
+    )
+    parser.add_argument(
+        "--execution-mode", choices=["paper", "live"], default=None,
+        help="Override execution mode (paper=simulate orders, live=real orders). "
+             "Defaults to 'paper' unless --live is set.",
+    )
     args = parser.parse_args()
 
     if args.verbose:
@@ -296,13 +341,30 @@ def main():
 
     duration = 30.0 if args.demo else args.duration
 
+    # Execution mode: --live implies live orders unless --execution-mode=paper overrides
+    exec_mode = args.execution_mode or ("live" if args.live else "paper")
+
     config = load_config({
         "starting_capital": args.capital,
         "execution.order_size_usd": args.order_size,
         "risk.min_roi_threshold": args.min_roi,
+        "execution.mode": exec_mode,
+        "data.use_mock_feed": not args.live,
     })
 
-    bot = ArbBot(config=config, duration=duration)
+    if args.live:
+        print(
+            "\n"
+            "  ⚠  LIVE MODE ACTIVE\n"
+            f"  Feed:      Polymarket WebSocket (real data)\n"
+            f"  Execution: {exec_mode.upper()} orders\n"
+            f"  Capital:   ${args.capital:,.2f} USDC\n"
+            f"  Order size: ${args.order_size:.2f} USDC\n"
+            "\n"
+            "  Press Ctrl+C to stop.\n"
+        )
+
+    bot = ArbBot(config=config, duration=duration, live=args.live)
 
     # Graceful shutdown on Ctrl+C
     def _handle_sigint(sig, frame):

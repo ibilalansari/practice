@@ -57,13 +57,16 @@ class ExecutionEngine:
         config: BotConfig,
         cache: MarketCache,
         portfolio: PortfolioState,
-        risk_manager=None,   # injected to avoid circular import
+        risk_manager=None,      # injected to avoid circular import
+        live_trader=None,       # LiveTrader instance, or None for paper mode
     ):
         self._config = config
         self._cache = cache
         self._portfolio = portfolio
         self._risk = risk_manager
-        self._trader = PaperTrader(config)
+        # Use LiveTrader if provided, otherwise fall back to PaperTrader
+        self._trader = live_trader if live_trader is not None else PaperTrader(config)
+        self._is_live = live_trader is not None
         self._execution_count = 0
         self._orphan_positions: list[Order] = []   # leg1 filled, leg2 failed
 
@@ -126,6 +129,15 @@ class ExecutionEngine:
         self._portfolio.trade_history.append(record)
         return record
 
+    async def _execute_via_trader(self, order: Order, snapshot) -> Order:
+        """
+        Dispatch to LiveTrader (async) or PaperTrader (sync) transparently.
+        Always returns an Order — never raises.
+        """
+        if self._is_live:
+            return await self._trader.execute_order(order, snapshot)
+        return self._trader.execute_order(order, snapshot)
+
     async def _execute_underpriced(
         self, opp: ArbOpportunity, record: TradeRecord
     ) -> TradeRecord:
@@ -148,7 +160,7 @@ class ExecutionEngine:
             price=snap.yes_ask * 1.02 if snap.yes_ask else 0,  # 2% buffer over ask
             size=order_size,
         )
-        yes_order = self._trader.execute_order(yes_order, snap)
+        yes_order = await self._execute_via_trader(yes_order, snap)
         record.yes_order = yes_order
 
         if yes_order.status == OrderStatus.REJECTED:
@@ -167,7 +179,7 @@ class ExecutionEngine:
             price=snap.no_ask * 1.02 if snap.no_ask else 0,
             size=matched_size,
         )
-        no_order = self._trader.execute_order(no_order, snap)
+        no_order = await self._execute_via_trader(no_order, snap)
         record.no_order = no_order
 
         # --- Calculate actual P&L ---
@@ -320,7 +332,7 @@ class ExecutionEngine:
             price=(snap_primary.yes_ask or 0) * 1.02,
             size=order_size,
         )
-        primary_order = self._trader.execute_order(primary_order, snap_primary)
+        primary_order = await self._execute_via_trader(primary_order, snap_primary)
 
         if primary_order.status == OrderStatus.REJECTED:
             record.result = TradeResult.FAILED
@@ -334,7 +346,7 @@ class ExecutionEngine:
             price=(snap_secondary.yes_ask or 0) * 1.02,
             size=primary_order.filled_size * primary_order.avg_fill_price,
         )
-        secondary_order = self._trader.execute_order(secondary_order, snap_secondary)
+        secondary_order = await self._execute_via_trader(secondary_order, snap_secondary)
 
         record.yes_order = primary_order
         record.no_order = secondary_order
